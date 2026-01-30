@@ -180,6 +180,7 @@ private:
 	Serial 			_uart {};				///< UART interface to GPS
 	unsigned			_baudrate{0};					///< current baudrate
 	const unsigned			_configured_baudrate{0};			///< configured baudrate (0=auto-detect)
+	unsigned			_autobaud_detected_baudrate{0};			///< baudrate detected via autobauding (0 if not used)
 	char				_port[20] {};					///< device / serial port path
 
 	bool				_healthy{false};				///< flag to signal if the GPS is ok
@@ -786,6 +787,13 @@ GPS::run()
 		param_get(handle, &gps_ubx_min_elev);
 	}
 
+	int32_t gps_ubx_rate = 0;
+	handle = param_find("GPS_UBX_RATE");
+
+	if (handle != PARAM_INVALID) {
+		param_get(handle, &gps_ubx_rate);
+	}
+
 	handle = param_find("GPS_UBX_MODE");
 
 	GPSDriverUBX::UBXMode ubx_mode{GPSDriverUBX::UBXMode::Normal};
@@ -938,6 +946,7 @@ GPS::run()
 					.dgnss_timeout = (uint8_t)gps_ubx_dgnss_to,
 					.min_cno = (uint8_t)gps_ubx_min_cno,
 					.min_elev = (int8_t)gps_ubx_min_elev,
+					.output_rate = (uint8_t)gps_ubx_rate,
 					.heading_offset = heading_offset,
 					.uart2_baudrate = f9p_uart2_baudrate,
 					.ppk_output = ppk_output > 0,
@@ -1011,7 +1020,40 @@ GPS::run()
 
 		gpsConfig.cfg_wipe = static_cast<bool>(gps_cfg_wipe) && !_cfg_wiped;
 
-		if (_helper && _helper->configure(_baudrate, gpsConfig) == 0) {
+		bool configured = false;
+		_autobaud_detected_baudrate = 0;
+
+		if (_helper) {
+			// Try configured baudrate first
+			if (_helper->configure(_baudrate, gpsConfig) == 0) {
+				configured = true;
+
+			} else if (_interface == GPSHelper::Interface::UART && _configured_baudrate != 0) {
+				// Autobaud: try standard baudrates
+				static constexpr unsigned baudrates[] = {115200, 57600, 38400, 9600, 230400, 460800, 921600};
+				PX4_INFO("GPS configuration failed at %u baud, trying autobaud...", _configured_baudrate);
+
+				for (unsigned test_baud : baudrates) {
+					if (test_baud == _configured_baudrate) {
+						continue;
+					}
+
+					if (_uart.setBaudrate(test_baud)) {
+						_baudrate = test_baud;
+
+						if (_helper->configure(_baudrate, gpsConfig) == 0) {
+							PX4_WARN("GPS autobaud: configured %u baud failed, using %u baud",
+								 _configured_baudrate, test_baud);
+							_autobaud_detected_baudrate = test_baud;
+							configured = true;
+							break;
+						}
+					}
+				}
+			}
+		}
+
+		if (configured) {
 
 			/* reset report */
 			memset(&_sensor_gps, 0, sizeof(_sensor_gps));
@@ -1260,7 +1302,14 @@ GPS::print_status()
 		break;
 	}
 
-	PX4_INFO("status: %s, port: %s, baudrate: %d", _healthy ? "OK" : "NOT OK", _port, _baudrate);
+	if (_autobaud_detected_baudrate != 0) {
+		PX4_INFO("status: %s, port: %s, baudrate: %d (autobaud, configured: %u)",
+			 _healthy ? "OK" : "NOT OK", _port, _baudrate, _configured_baudrate);
+
+	} else {
+		PX4_INFO("status: %s, port: %s, baudrate: %d", _healthy ? "OK" : "NOT OK", _port, _baudrate);
+	}
+
 	PX4_INFO("sat info: %s", (_p_report_sat_info != nullptr) ? "enabled" : "disabled");
 	PX4_INFO("rate reading: \t\t%6i B/s", _rate_reading);
 
